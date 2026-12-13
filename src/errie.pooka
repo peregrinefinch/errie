@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Build source diagnostics from any tool that can provide a UTF-8 byte span.
+////
+//// ```pooka
+//// module main
+////
+//// import errie
+//// import pooka/io
+////
+//// main() {
+////   let source = errie.Source("example.txt", "let count = @")
+////   let report = errie.error("Unexpected character")
+////     .at(errie.Span(12, 13), "a value should start here")
+////     .with_note("Try a number or a name")
+////   io.eprintln(errie.render_with(source, report, errie.unicode()))
+//// }
+//// ```
+module errie
+
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// The name displayed in the report and the exact text the tool processed.
+class Source(name: String, text: String)
+
+/// A zero-based, half-open byte range. Equal offsets mark a point.
+class Span(start: Int, end: Int)
+
+class Label(span: Span, message: String)
+
+class Diagnostic(
+  severity: String,
+  message: String,
+  label: Option(Label),
+  notes: List(String),
+  related: List(Label)
+) {
+  at(span: Span, annotation: String) -> Diagnostic {
+    Diagnostic(severity, message, Some(Label(span, annotation)), notes, related)
+  }
+
+  with_label(span: Span, annotation: String) -> Diagnostic {
+    Diagnostic(
+      severity,
+      message,
+      label,
+      notes,
+      [Label(span, annotation), ..related]
+    )
+  }
+
+  with_note(text: String) -> Diagnostic {
+    Diagnostic(severity, message, label, [text, ..notes], related)
+  }
+}
+
+error(message: String) -> Diagnostic {
+  Diagnostic("error", message, None, [], [])
+}
+
+warning(message: String) -> Diagnostic {
+  Diagnostic("warning", message, None, [], [])
+}
+
+/// Frame glyphs and the prefix used for notes. Use a single-cell marker.
+class Frame(
+  location: String,
+  gutter: String,
+  marker: String,
+  footer: String,
+  note: String
+)
+
+/// ANSI SGR parameters, such as "1;31". An empty string leaves a role unstyled.
+class Palette(error: String, warning: String, frame: String, note: String)
+
+class Theme(
+  frame: Frame,
+  palette: Palette,
+  tab_width: Int,
+  label_colour: Option(String)
+) {
+  with_frame(value: Frame) -> Theme {
+    Theme(value, palette, tab_width, label_colour)
+  }
+
+  with_palette(value: Palette) -> Theme {
+    Theme(frame, value, tab_width, label_colour)
+  }
+
+  with_label_colour(sgr: String) -> Theme {
+    Theme(frame, palette, tab_width, Some(sgr))
+  }
+
+  with_tab_width(value: Int) -> Theme {
+    Theme(frame, palette, int.max(1, value), label_colour)
+  }
+}
+
+plain() -> Theme {
+  Theme(Frame("-->", "|", "^", "", "note:"), Palette("", "", "", ""), 4, None)
+}
+
+unicode() -> Theme {
+  plain().with_frame(Frame("╭─", "│", "^", "╰─", "note:"))
+}
+
+colour() -> Theme {
+  unicode().with_palette(
+    Palette(
+      "38;2;217;91;23",
+      "38;2;255;182;75",
+      "38;2;139;148;168",
+      "38;2;167;139;202"
+    )
+  )
+}
+
+/// Render stable ASCII output for logs and snapshots.
+render(source: Source, diagnostic: Diagnostic) -> String {
+  render_with(source, diagnostic, plain())
+}
+
+render_with(source: Source, diagnostic: Diagnostic, theme: Theme) -> String {
+  let accent = match diagnostic.severity {
+    "warning" -> theme.palette.warning
+    _ -> theme.palette.error
+  }
+  let heading = _paint(diagnostic.severity + ":", accent) + " " + diagnostic.message
+  let parts = string.split(source.text, "\n")
+  let size = string.byte_size(source.text)
+  let primary = match diagnostic.label {
+    Some(label) -> [_prepare(parts, size, label, accent)]
+    None -> []
+  }
+  let label_accent = match theme.label_colour {
+    Some(sgr) -> sgr
+    None -> theme.palette.note
+  }
+  let related = list.map(list.reverse(diagnostic.related), fn(label) {
+    _prepare(parts, size, label, label_accent)
+  })
+  let excerpts = list.concat(primary, related)
+  let number = list.fold(excerpts, 1, fn(largest, excerpt) {
+    int.max(largest, excerpt.last_line)
+  })
+  let width = string.length(int.to_string(number))
+  let excerpt = list.flat_map(excerpts, fn(excerpt) {
+    _excerpt(source.name, excerpt, theme, width)
+  })
+  let notes = list.map(list.reverse(diagnostic.notes), fn(note) {
+    _note(note, theme)
+  })
+  string.join([heading, ..list.concat(excerpt, notes)], "\n")
+}
+
+_note(text: String, theme: Theme) -> String {
+  _paint(theme.frame.note, theme.palette.note) + " " + text
+}
+
+_paint(text: String, sgr: String) -> String {
+  match sgr {
+    "" -> text
+    _ -> "\u{1b}[" + sgr + "m" + text + "\u{1b}[0m"
+  }
+}
+
+class _Line(number: Int, offset: Int, text: String)
+
+class _Excerpt(label: Label, accent: String, lines: List(_Line), last_line: Int)
+
+_prepare(parts: List(String), size: Int, label: Label, accent: String) -> _Excerpt {
+  let start = label.span.start
+  let end = label.span.end
+  match start < 0 || end < start || end > size {
+    True -> _Excerpt(label, accent, [], 0)
+    False -> {
+      let lines = _lines(parts, 1, 0, start, int.max(start, end - 1))
+      let last_line = match lines {
+        [first, ..] -> first.number + list.length(lines) - 1
+        [] -> 0
+      }
+      _Excerpt(label, accent, lines, last_line)
+    }
+  }
+}
+
+_excerpt(name: String, excerpt: _Excerpt, theme: Theme, width: Int) -> List(
+  String
+) {
+  let frame = theme.palette.frame
+  let indent = "  " + string.repeat(" ", width + 1)
+  let edge = match theme.frame.footer {
+    "" -> "  "
+    _ -> indent
+  }
+  let location = edge + _paint(theme.frame.location, frame) + " " + name
+  match excerpt.lines {
+    [] -> [location, _note("source span is out of bounds", theme)]
+    [first, ..] -> {
+      let column = _column(
+        string.graphemes(first.text),
+        excerpt.label.span.start - first.offset,
+        0,
+        int.max(1, theme.tab_width)
+      )
+      let location = location + ":" + int.to_string(first.number) + ":" + int.to_string(
+        column + 1
+      )
+      let rows = list.flat_map(excerpt.lines, fn(line) {
+        _rows(line, excerpt.label, width, theme, excerpt.accent)
+      })
+      let footer = match theme.frame.footer {
+        "" -> []
+        foot -> [indent + _paint(foot, frame)]
+      }
+      let spacer = match theme.frame.footer {
+        "" -> []
+        _ -> [indent + _paint(theme.frame.gutter, frame)]
+      }
+      [location, ..list.concat(spacer, list.concat(rows, footer))]
+    }
+  }
+}
+
+_lines(
+  parts: List(String),
+  number: Int,
+  offset: Int,
+  start: Int,
+  last_byte: Int
+) -> List(_Line) {
+  match parts {
+    [raw, ..rest] if offset <= last_byte -> {
+      let next = offset + string.byte_size(raw) + 1
+      match next <= start {
+        True -> _lines(rest, number + 1, next, start, last_byte)
+        False -> {
+          let text = string.remove_suffix(raw, "\r")
+          [
+            _Line(number, offset, text),
+            .._lines(rest, number + 1, next, start, last_byte)
+          ]
+        }
+      }
+    }
+    _ -> []
+  }
+}
+
+_rows(line: _Line, label: Label, width: Int, theme: Theme, accent: String) -> List(
+  String
+) {
+  let tabs = int.max(1, theme.tab_width)
+  let graphemes = string.graphemes(line.text)
+  let left = _column(graphemes, label.span.start - line.offset, 0, tabs)
+  let right = _column(graphemes, label.span.end - line.offset, 0, tabs)
+  let markers = string.repeat(theme.frame.marker, int.max(1, right - left))
+  let number = string.pad_start(int.to_string(line.number), width, " ")
+  let gutter = _paint(theme.frame.gutter, theme.palette.frame)
+  let annotation = match label.message != "" && label.span.start >= line.offset {
+    True -> " " + label.message
+    False -> ""
+  }
+  [
+    "  " + _paint(number, theme.palette.frame) + " " + gutter + " " + string.replace(
+      line.text,
+      "\t",
+      string.repeat(" ", tabs)
+    ),
+    "  " + string.repeat(" ", width) + " " + gutter + " " + string.repeat(
+      " ",
+      left
+    ) + _paint(markers + annotation, accent)
+  ]
+}
+
+_column(graphemes: List(String), bytes: Int, column: Int, tabs: Int) -> Int {
+  match graphemes {
+    [first, ..rest] if bytes >= string.byte_size(first) -> {
+      let width = match first {
+        "\t" -> tabs
+        _ -> 1
+      }
+      _column(rest, bytes - string.byte_size(first), column + width, tabs)
+    }
+    _ -> column
+  }
+}

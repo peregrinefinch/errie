@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module render_test
+
+import errie
+import pooka/string
+
+test "renders a custom lexer span with an annotation and ordered notes" {
+  let source = errie.Source("sample.txt", "first\nabc @ def")
+  let diagnostic = errie.error("unexpected character")
+    .at(errie.Span(10, 11), "remove this character")
+    .with_note("first note")
+    .with_note("second note")
+  assert errie.render(source, diagnostic) ==
+  "error: unexpected character\n  --> sample.txt:2:5\n  2 | abc @ def\n    |     ^ remove this character\nnote: first note\nnote: second note"
+}
+
+test "renders point spans at EOF on an empty trailing line" {
+  let source = errie.Source("sample.txt", "é\r\n")
+  let diagnostic = errie.error("incomplete input").at(errie.Span(4, 4), "")
+  assert errie.render(source, diagnostic) ==
+  "error: incomplete input\n  --> sample.txt:2:1\n  2 | \n    | ^"
+}
+
+test "keeps multiline ranges half open at the next line" {
+  let source = errie.Source("sample.txt", "ab\ncd\nef")
+  let diagnostic = errie.warning("range").at(errie.Span(1, 6), "starts here")
+  assert errie.render(source, diagnostic) ==
+  "warning: range\n  --> sample.txt:1:2\n  1 | ab\n    |  ^ starts here\n  2 | cd\n    | ^^"
+}
+
+test "expands tabs and accounts for multibyte characters" {
+  let source = errie.Source("sample.txt", "\té@")
+  let diagnostic = errie.error("bad character").at(errie.Span(3, 4), "")
+  assert errie.render(source, diagnostic) ==
+  "error: bad character\n  --> sample.txt:1:6\n  1 |     é@\n    |      ^"
+}
+
+test "reports invalid offsets without drawing a misleading excerpt" {
+  let source = errie.Source("sample.txt", "")
+  let diagnostic = errie.error("bad span").at(errie.Span(0, 1), "")
+  assert errie.render(source, diagnostic) ==
+  "error: bad span\n  --> sample.txt\nnote: source span is out of bounds"
+}
+
+test "renders a diagnostic when the producer has no location" {
+  let source = errie.Source("sample.txt", "")
+  assert errie.render(source, errie.error("no input")) == "error: no input"
+}
+
+test "accepts a custom frame and tab width" {
+  let source = errie.Source("sample.txt", "\t@")
+  let diagnostic = errie.error("bad").at(errie.Span(1, 2), "here").with_note(
+    "try again"
+  )
+  let theme = errie.unicode()
+    .with_frame(errie.Frame("→", "│", "~", "╰─", "hint:"))
+    .with_tab_width(2)
+  assert errie.render_with(source, diagnostic, theme) ==
+  "error: bad\n    → sample.txt:1:3\n    │\n  1 │   @\n    │   ~ here\n    ╰─\nhint: try again"
+}
+
+test "lets callers style severity independently" {
+  let source = errie.Source("sample.txt", "")
+  let theme = errie.plain().with_palette(errie.Palette("31", "33", "", ""))
+  assert errie.render_with(source, errie.warning("careful"), theme) ==
+  "\u{1b}[33mwarning:\u{1b}[0m careful"
+}
+
+test "aligns the frame and carets for labels on lines 1, 13, 145 and 3456" {
+  let source = errie.Source("large.txt", string.repeat("x\n", 3455) + "x")
+  let report = errie.error("mismatched values")
+    .at(errie.Span(0, 1), "first value")
+    .with_label(errie.Span(24, 25), "second value")
+    .with_label(errie.Span(288, 289), "third value")
+    .with_label(errie.Span(6910, 6911), "fourth value")
+    .with_note("All four values must agree")
+  assert errie.render_with(source, report, errie.unicode()) ==
+  "error: mismatched values\n       ╭─ large.txt:1:1\n       │\n     1 │ x\n       │ ^ first value\n       ╰─\n       ╭─ large.txt:13:1\n       │\n    13 │ x\n       │ ^ second value\n       ╰─\n       ╭─ large.txt:145:1\n       │\n   145 │ x\n       │ ^ third value\n       ╰─\n       ╭─ large.txt:3456:1\n       │\n  3456 │ x\n       │ ^ fourth value\n       ╰─\nnote: All four values must agree"
+}

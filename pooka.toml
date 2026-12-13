@@ -1,0 +1,16 @@
+name = "errie"
+version = "1.0.0"
+description = "Source diagnostics for Pooka tools"
+
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "errie" }
+links = [{ title = "Compiler", href = "https://github.com/pooka-lang/pooka" }]
+
+[dependencies]
+pooka_stdlib = ">= 0.4.1 and < 1.0.0"
+
+[[documentation.pages]]
+title = "Rendering diagnostics"
+path = "guide.html"
+source = "docs/guide.md"
